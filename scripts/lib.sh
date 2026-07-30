@@ -57,10 +57,38 @@ log_event() {
   printf '%s\n' "$line" >&2
 }
 
-die() { log_error "$*"; exit 1; }
+die() {
+  # Prefer a single clear stderr line for humans; also log if dirs exist.
+  local msg="$*"
+  if [[ -d "${LOG_DIR:-}" ]] || mkdir -p "${LOG_DIR:-/tmp}" 2>/dev/null; then
+    log_error "$msg"
+  else
+    printf 'ERROR: %s\n' "$msg" >&2
+  fi
+  exit 1
+}
 
 need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+  local cmd="$1"
+  local hint="${2-}"
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    if [[ -n "$hint" ]]; then
+      die "Missing required command: ${cmd}. ${hint}"
+    fi
+    die "Missing required command: ${cmd}"
+  fi
+}
+
+# Fail with a multi-line prerequisite error (title + details on stderr).
+die_prereq() {
+  local title="$1"
+  shift
+  log_error "$title"
+  local line
+  for line in "$@"; do
+    printf '       %s\n' "$line" >&2
+  done
+  exit 1
 }
 
 # ── ids / paths ──────────────────────────────────────────────────────────────
@@ -155,8 +183,66 @@ json_set_string() {
 # ── git helpers ──────────────────────────────────────────────────────────────
 
 git_repo_root() {
-  git -C "${ROOT_DIR}" rev-parse --show-toplevel 2>/dev/null \
-    || die "Not inside a git repository. Run from a cloned project with git init, or nest this distro inside a repo."
+  local root
+  if ! root="$(git -C "${ROOT_DIR}" rev-parse --show-toplevel 2>/dev/null)"; then
+    die_prereq "Not inside a git repository." \
+      "Agent Distro must run from a git project root (or nested path)." \
+      "Fix: cd into your project, or run: git init && git add -A && git commit -m 'init'"
+  fi
+  printf '%s\n' "$root"
+}
+
+require_git_ready() {
+  # Validates git is installed, repo exists, and HEAD is resolvable.
+  need_cmd git "Install git (https://git-scm.com/) and ensure it is on PATH."
+  local root
+  root="$(git_repo_root)"
+  if ! git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
+    die_prereq "Git repository has no commits yet." \
+      "Worktrees need a base revision to fork from." \
+      "Fix: git add -A && git commit -m 'init'"
+  fi
+  printf '%s\n' "$root"
+}
+
+# Returns 0 if the main working tree has no uncommitted changes.
+# Usage: git_worktree_is_clean [repo_root]
+git_worktree_is_clean() {
+  local root="${1:-}"
+  [[ -n "$root" ]] || root="$(git_repo_root)"
+  local dirty
+  dirty="$(git -C "$root" status --porcelain 2>/dev/null || true)"
+  [[ -z "$dirty" ]]
+}
+
+# Exit with a clear error if the repo working tree is dirty.
+# Skips the check when ALLOW_DIRTY_WORKTREE=1 (env) for advanced use.
+require_clean_worktree() {
+  local root="${1:-}"
+  [[ -n "$root" ]] || root="$(git_repo_root)"
+
+  if [[ "${ALLOW_DIRTY_WORKTREE:-0}" == "1" ]]; then
+    log_warn "Skipping dirty-worktree check (ALLOW_DIRTY_WORKTREE=1)"
+    return 0
+  fi
+
+  local dirty
+  dirty="$(git -C "$root" status --porcelain 2>/dev/null || true)"
+  if [[ -n "$dirty" ]]; then
+    log_error "Git working tree is not clean. Refusing to create a worker worktree."
+    printf '       Uncommitted changes in %s:\n' "$root" >&2
+    printf '%s\n' "$dirty" | head -n 30 | sed 's/^/         /' >&2
+    local count
+    count="$(printf '%s\n' "$dirty" | wc -l | tr -d ' ')"
+    if [[ "$count" -gt 30 ]]; then
+      printf '         … and %s more lines (git status)\n' "$((count - 30))" >&2
+    fi
+    printf '       Fix: commit or stash your changes, then retry.\n' >&2
+    printf '       Override (not recommended): ALLOW_DIRTY_WORKTREE=1 %s …\n' \
+      "$(basename "${0:-spawn-worker.sh}")" >&2
+    exit 1
+  fi
+  log_info "Git working tree is clean"
 }
 
 detect_base_branch() {
@@ -167,7 +253,9 @@ detect_base_branch() {
   local root
   root="$(git_repo_root)"
   if ! git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
-    die "Repository has no commits yet. Create an initial commit before spawning workers."
+    die_prereq "Repository has no commits yet." \
+      "Create an initial commit before spawning workers." \
+      "Fix: git add -A && git commit -m 'init'"
   fi
   if git -C "$root" show-ref --verify --quiet refs/heads/main; then
     echo "main"
@@ -175,6 +263,21 @@ detect_base_branch() {
     echo "master"
   else
     git -C "$root" rev-parse --abbrev-ref HEAD
+  fi
+}
+
+require_base_branch() {
+  local root="$1"
+  local branch="$2"
+  if ! git -C "$root" rev-parse --verify "$branch" >/dev/null 2>&1; then
+    die_prereq "Base branch not found: ${branch}" \
+      "Choose an existing branch with --base <branch>." \
+      "Tip: git branch -a"
+  fi
+  # Ensure it resolves to a commit (not a dangling ref)
+  if ! git -C "$root" rev-parse --verify "${branch}^{commit}" >/dev/null 2>&1; then
+    die_prereq "Base ref '${branch}' does not point at a commit." \
+      "Fix the ref or pass --base HEAD after creating a commit."
   fi
 }
 
@@ -194,13 +297,50 @@ tmux_session_exists() {
   tmux has-session -t "$1" 2>/dev/null
 }
 
+# Ensure the tmux server is reachable and the crew session exists.
+# Starts a detached session when missing (which also starts the server).
+# On failure, exits with a clear prerequisite error.
 ensure_tmux_session() {
   local session="$1"
-  if ! tmux_session_exists "$session"; then
-    # Detached session with a harmless holding pane
-    tmux new-session -d -s "$session" -n "lead" "bash -lc 'echo \"[agent-distro] lead session ready\"; exec bash'"
-    log_info "Created tmux session: ${session}"
+
+  need_cmd tmux "Install tmux (e.g. brew install tmux / apt install tmux)."
+
+  # Probe the server. `tmux list-sessions` fails when no server is running;
+  # that is fine — we will create one via new-session.
+  if ! tmux list-sessions >/dev/null 2>&1; then
+    log_info "No tmux server running; starting one with session '${session}'"
   fi
+
+  if tmux_session_exists "$session"; then
+    log_info "tmux session already running: ${session}"
+    return 0
+  fi
+
+  local err
+  if ! err="$(tmux new-session -d -s "$session" -n "lead" \
+      "bash -lc 'echo \"[agent-distro] lead session ready\"; exec bash'" 2>&1)"; then
+    die_prereq "Failed to start tmux session '${session}'." \
+      "${err:-tmux new-session failed}" \
+      "Is TMUX_TMPDIR writable? Try: tmux kill-server && retry." \
+      "Or spawn without a pane: --no-tmux"
+  fi
+
+  if ! tmux_session_exists "$session"; then
+    die_prereq "tmux session '${session}' was not created." \
+      "Check tmux permissions and socket path (echo \$TMUX_TMPDIR)." \
+      "Or spawn without a pane: --no-tmux"
+  fi
+
+  log_info "Created tmux session: ${session}"
+}
+
+# Validate tmux is usable and ensure the crew session exists.
+# Call before any worker pane launch. No-op side effect: may start tmux.
+require_tmux_ready() {
+  local session="${1:-}"
+  [[ -n "$session" ]] || session="$(tmux_session_name)"
+  ensure_tmux_session "$session"
+  printf '%s\n' "$session"
 }
 
 pane_alive() {
