@@ -1,0 +1,16 @@
+# Orchestrator runtime state (restart-proof locally; do not commit live crews)
+.orchestrator/crew/*
+!.orchestrator/crew/.gitkeep
+.orchestrator/logs/*
+!.orchestrator/logs/.gitkeep
+.orchestrator/inbox/*
+!.orchestrator/inbox/.gitkeep
+.orchestrator/worktrees/
+.orchestrator/config.local.env
+
+# OS / editor
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
