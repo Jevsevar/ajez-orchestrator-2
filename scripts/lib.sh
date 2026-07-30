@@ -160,9 +160,12 @@ detect_base_branch() {
   fi
   local root
   root="$(git_repo_root)"
-  if git -C "$root" rev-parse --verify main >/dev/null 2>&1; then
+  if ! git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
+    die "Repository has no commits yet. Create an initial commit before spawning workers."
+  fi
+  if git -C "$root" show-ref --verify --quiet refs/heads/main; then
     echo "main"
-  elif git -C "$root" rev-parse --verify master >/dev/null 2>&1; then
+  elif git -C "$root" show-ref --verify --quiet refs/heads/master; then
     echo "master"
   else
     git -C "$root" rev-parse --abbrev-ref HEAD
@@ -175,7 +178,9 @@ tmux_session_name() {
   # One tmux session per host repo so panes stay grouped.
   local repo leaf
   repo="$(git_repo_root 2>/dev/null || echo "$ROOT_DIR")"
-  leaf="$(basename "$repo" | tr -c 'A-Za-z0-9._-' '_')"
+  # BSD tr treats some char-class ranges oddly; keep alnum only, squeeze.
+  leaf="$(basename "$repo" | tr -cs 'A-Za-z0-9' '-' | sed -e 's/^-//' -e 's/-$//')"
+  [[ -n "$leaf" ]] || leaf="repo"
   printf '%s-%s\n' "${TMUX_SESSION_PREFIX}" "$leaf"
 }
 

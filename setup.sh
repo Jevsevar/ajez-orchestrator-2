@@ -58,6 +58,11 @@ fi
 
 if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   pass "git repository detected"
+  if git -C "$ROOT_DIR" rev-parse --verify HEAD >/dev/null 2>&1; then
+    pass "git HEAD present (worktrees can fork a base branch)"
+  else
+    note "git repo has no commits yet — workers need: git add -A && git commit -m 'init'"
+  fi
 else
   note "not a git repo yet — run: git init && git add -A && git commit -m 'init'"
 fi
