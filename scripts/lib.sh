@@ -5,7 +5,9 @@
 set -euo pipefail
 
 # Resolve repo root from any script under scripts/
-_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# BASH_SOURCE is reliable under bash; fall back when sourced from other shells.
+_LIB_SRC="${BASH_SOURCE[0]:-$0}"
+_LIB_DIR="$(cd "$(dirname "${_LIB_SRC}")" && pwd)"
 ROOT_DIR="$(cd "${_LIB_DIR}/.." && pwd)"
 ORCH_DIR="${ROOT_DIR}/.orchestrator"
 CREW_DIR="${ORCH_DIR}/crew"
@@ -66,7 +68,11 @@ need_cmd() {
 generate_worker_id() {
   local stamp rand
   stamp="$(date -u +"%Y%m%d-%H%M%S")"
-  rand="$(LC_ALL=C tr -dc 'a-f0-9' </dev/urandom 2>/dev/null | head -c 4 || echo "x$$")"
+  # Prefer od (portable); fall back to pid.
+  rand="$(od -An -N2 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  if [[ -z "$rand" || "${#rand}" -lt 4 ]]; then
+    rand="$(printf '%04x' "$$")"
+  fi
   printf 'w-%s-%s\n' "$stamp" "$rand"
 }
 
