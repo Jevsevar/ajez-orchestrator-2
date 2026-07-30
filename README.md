@@ -254,6 +254,8 @@ AGENT_ARGS=--yolo
 
 ## Examples
 
+**Full walkthrough:** [`examples/demo-task.md`](./examples/demo-task.md) — spawn 3 workers on a sample repo, monitor, collect, with exact commands and expected state files.
+
 ### Parallel scouts, then ships
 
 ```bash
