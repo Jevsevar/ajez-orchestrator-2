@@ -159,24 +159,59 @@ json_get() {
 }
 
 # Set/replace a top-level string field in a flat-ish JSON object file.
-# Rewrites the whole manifest via write_manifest helpers preferred; this is a
-# lightweight in-place status updater.
+# Pure bash line rewrite — avoids sed delimiter clashes with paths ("/Users/...").
 json_set_string() {
   local file="$1" key="$2" value="$3"
-  local esc tmp
+  local esc tmp found indent comma line
   esc="$(json_escape "$value")"
   tmp="${file}.tmp.$$"
+  found=0
+
   if [[ ! -f "$file" ]]; then
     printf '{\n  "%s": "%s"\n}\n' "$key" "$esc" > "$tmp"
     mv "$tmp" "$file"
     return 0
   fi
-  if grep -qE "\"${key}\"[[:space:]]*:" "$file"; then
-    sed -E "s/(\"${key}\"[[:space:]]*:[[:space:]]*)\"(([^\"]|\\\\.)*)\"/\1\"${esc}\"/" "$file" > "$tmp"
-  else
-    # Insert before final closing brace
-    sed -E "\$s/}/,\n  \"${key}\": \"${esc}\"\n}/" "$file" > "$tmp"
+
+  : > "$tmp"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if printf '%s\n' "$line" | grep -qE "\"${key}\"[[:space:]]*:"; then
+      indent="$(printf '%s' "$line" | sed -E 's/^([[:space:]]*).*/\1/')"
+      comma=""
+      if printf '%s' "$line" | grep -qE ',[[:space:]]*$'; then
+        comma=","
+      fi
+      printf '%s"%s": "%s"%s\n' "$indent" "$key" "$esc" "$comma" >> "$tmp"
+      found=1
+    else
+      printf '%s\n' "$line" >> "$tmp"
+    fi
+  done < "$file"
+
+  if [[ "$found" -eq 0 ]]; then
+    # Rebuild: all non-closing lines, ensure trailing comma on last field, append key, close.
+    local tmp2="${file}.tmp2.$$" body_line last_field=""
+    : > "$tmp2"
+    printf '{\n' >> "$tmp2"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      # skip bare braces / empty lines
+      stripped="$(printf '%s' "$line" | tr -d '[:space:]')"
+      if [[ -z "$stripped" || "$stripped" == "{" || "$stripped" == "}" ]]; then
+        continue
+      fi
+      body_line="$(printf '%s' "$line" | sed -e 's/,[[:space:]]*$//')"
+      if [[ -n "$last_field" ]]; then
+        printf '%s,\n' "$last_field" >> "$tmp2"
+      fi
+      last_field="$body_line"
+    done < "$file"
+    if [[ -n "$last_field" ]]; then
+      printf '%s,\n' "$last_field" >> "$tmp2"
+    fi
+    printf '  "%s": "%s"\n}\n' "$key" "$esc" >> "$tmp2"
+    mv "$tmp2" "$tmp"
   fi
+
   mv "$tmp" "$file"
 }
 

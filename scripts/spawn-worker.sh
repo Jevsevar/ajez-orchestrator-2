@@ -289,17 +289,15 @@ if [[ -n "$TASK_PATH" ]]; then
 else
   local_template="${TEMPLATES_DIR}/task-${TASK_TYPE}.md"
   if [[ -f "$local_template" ]]; then
-    # Escape sed replacement delimiters in user text
-    _sed_escape() { printf '%s' "$1" | sed -e 's/[\/&|]/g'; }
-    if ! sed \
-      -e "s|{{TITLE}}|$(_sed_escape "$TITLE")|g" \
-      -e "s|{{GOAL}}|$(_sed_escape "$GOAL")|g" \
-      -e "s|{{WORKER_ID}}|$(_sed_escape "$WORKER_ID")|g" \
-      -e "s|{{TASK_TYPE}}|$(_sed_escape "$TASK_TYPE")|g" \
-      -e "s|{{BRANCH}}|$(_sed_escape "$BRANCH")|g" \
-      "$local_template" > "${CREW_PATH}/task.md"; then
-      spawn_fail "Failed to render task template ${local_template}"
-    fi
+    # Bash-native placeholder expansion (avoids BSD sed delimiter issues).
+    _tpl="$(cat "$local_template")" || spawn_fail "Failed to read task template ${local_template}"
+    _tpl="${_tpl//\{\{TITLE\}\}/${TITLE}}"
+    _tpl="${_tpl//\{\{GOAL\}\}/${GOAL}}"
+    _tpl="${_tpl//\{\{WORKER_ID\}\}/${WORKER_ID}}"
+    _tpl="${_tpl//\{\{TASK_TYPE\}\}/${TASK_TYPE}}"
+    _tpl="${_tpl//\{\{BRANCH\}\}/${BRANCH}}"
+    printf '%s\n' "$_tpl" > "${CREW_PATH}/task.md" || spawn_fail "Failed to write task.md from template"
+    unset _tpl
   else
     cat > "${CREW_PATH}/task.md" <<EOF || spawn_fail "Failed to write task.md"
 # ${TITLE}
